@@ -1,26 +1,31 @@
-import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { BatchWriteCommand, QueryCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 
+import type { Measurement } from './measurement.js';
+import { deviceId, measurementKeys, rangeBounds } from './keys.js';
 import type { MeasurementSubmission, MeasurementType } from './submission.js';
 
-/**
- * Your canonical measurement shape — the read-side counterpart of your table
- * design (element 2). Replace `unknown` with the model you design; it must be
- * able to represent both measurement types.
- */
-export type Measurement = unknown;
+export type { Measurement } from './measurement.js';
 
 /**
  * The storage boundary of the service. The two operations mirror the API
- * perimeter; reshape these signatures if your design calls for it.
+ * perimeter, scoped to the verified caller: every read and write is confined
+ * to the caller's partition (pk = appId).
  */
 export interface MeasurementRepository {
-  storeSubmission(submission: MeasurementSubmission): Promise<void>;
-  findByTypeAndRange(type: MeasurementType, from: Date, to: Date): Promise<Measurement[]>;
+  storeSubmission(appId: string, submission: MeasurementSubmission): Promise<void>;
+  findByTypeAndRange(
+    appId: string,
+    type: MeasurementType,
+    from: Date,
+    to: Date
+  ): Promise<Measurement[]>;
 }
 
+const BATCH_WRITE_LIMIT = 25; // DynamoDB BatchWriteItem limit
+
 /**
- * This is where your table design goes to work: key construction on write,
- * query shape on read. The constructor wiring is done; the rest is yours.
+ * Key construction on write, query shape on read. See
+ * infrastructure/measurement-storage.tf for the table design this implements.
  */
 export class DynamoDbMeasurementRepository implements MeasurementRepository {
   constructor(
@@ -28,15 +33,72 @@ export class DynamoDbMeasurementRepository implements MeasurementRepository {
     private readonly tableName: string
   ) {}
 
-  async storeSubmission(_submission: MeasurementSubmission): Promise<void> {
-    throw new Error('Not implemented');
+  async storeSubmission(appId: string, submission: MeasurementSubmission): Promise<void> {
+    // One item per measurement. Dedupe within the submission in memory
+    // (BatchWriteItem rejects duplicate keys in one batch); cross-submission
+    // duplicates are absorbed by the contentHash in the sk — the put
+    // overwrites the identical item, so retries and re-syncs are idempotent.
+    const items = new Map<string, Record<string, unknown>>();
+    for (const measurement of submission.measurements) {
+      const keys = measurementKeys(appId, submission, measurement);
+      if (items.has(keys.sk)) continue;
+      items.set(keys.sk, {
+        ...keys,
+        device: submission.device,
+        deviceId: deviceId(submission.device),
+        type: measurement.type,
+        takenAt: measurement.takenAt,
+        takenAtUtc: new Date(measurement.takenAt).toISOString(),
+        values: measurement.values,
+      });
+    }
+
+    const all = [...items.values()];
+    for (let i = 0; i < all.length; i += BATCH_WRITE_LIMIT) {
+      const chunk = all.slice(i, i + BATCH_WRITE_LIMIT);
+      await this.client.send(
+        new BatchWriteCommand({
+          RequestItems: {
+            [this.tableName]: chunk.map((Item) => ({ PutRequest: { Item } })),
+          },
+        })
+      );
+    }
   }
 
   async findByTypeAndRange(
-    _type: MeasurementType,
-    _from: Date,
-    _to: Date
+    appId: string,
+    type: MeasurementType,
+    from: Date,
+    to: Date
   ): Promise<Measurement[]> {
-    throw new Error('Not implemented');
+    const { fromSk, toSk } = rangeBounds(type, from, to);
+    const results: Measurement[] = [];
+
+    // Page through the range query; the sk tail (deviceId#contentHash) never
+    // disturbs the BETWEEN ordering, so no GSI and no filter is needed.
+    let ExclusiveStartKey: Record<string, unknown> | undefined;
+    do {
+      const response = await this.client.send(
+        new QueryCommand({
+          TableName: this.tableName,
+          KeyConditionExpression: 'pk = :pk AND sk BETWEEN :fromSk AND :toSk',
+          ExpressionAttributeValues: {
+            ':pk': appId,
+            ':fromSk': fromSk,
+            ':toSk': toSk,
+          },
+          ExclusiveStartKey,
+        })
+      );
+      for (const item of response.Items ?? []) {
+        // Strip storage internals; the API shape is device/type/takenAt/values.
+        const { pk: _pk, sk: _sk, takenAtUtc: _takenAtUtc, deviceId: _deviceId, ...measurement } = item;
+        results.push(measurement as unknown as Measurement);
+      }
+      ExclusiveStartKey = response.LastEvaluatedKey;
+    } while (ExclusiveStartKey !== undefined);
+
+    return results;
   }
 }
